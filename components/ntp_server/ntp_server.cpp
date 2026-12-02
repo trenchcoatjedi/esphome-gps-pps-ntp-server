@@ -16,8 +16,6 @@
 #include <esp_timer.h>
 #include <esp_heap_caps.h>
 #include <atomic>
-#include "esphome/components/ethernet/ethernet_component.h"
-#include "esphome/components/ethernet/w5500_custom_spi.h"
 #include <lwip/etharp.h>
 #include <lwip/tcpip.h>
 #include <esp_netif_net_stack.h>
