@@ -4,6 +4,7 @@
 #include <driver/mcpwm_cap.h>
 #endif
 #include <sys/time.h>
+#include <cinttypes>
 #include <cstdlib>
 #ifdef USE_ESP_IDF
 #include "esp_system.h"
@@ -112,6 +113,20 @@ void GPSPPSTime::start_pps_capture_() {}
 
 void GPSPPSTime::setup() {
   ESP_LOGI(TAG, "Setting up GPS PPS time source...");
+#ifdef GPS_PPS_TIME_GPS_DATA_API
+  ESP_LOGI(TAG, "NMEA time from the gps component's native parser (GPSData, RMC status A); GSV from UART tap");
+#else
+  ESP_LOGI(TAG, "NMEA time from the gps component's TinyGPS++ (TinyGPSPlus); GSV from UART tap");
+#endif
+#ifdef USE_UART_DEBUGGER
+  if (this->nmea_tap_uart_ != nullptr) {
+    // Called for every byte the gps component reads, in its loop(); RX only.
+    this->nmea_tap_uart_->add_debug_callback([this](uart::UARTDirection direction, uint8_t byte) {
+      if (direction == uart::UART_DIRECTION_RX)
+        this->on_nmea_tap_byte_(byte);
+    });
+  }
+#endif
   this->pps_pin_->setup();
   this->pps_pin_->attach_interrupt(&GPSPPSTime::pps_isr, this, gpio::INTERRUPT_RISING_EDGE);
   this->start_pps_capture_();
@@ -120,7 +135,8 @@ void GPSPPSTime::setup() {
   if (reason == ESP_RST_PANIC && crash_ctx.magic == 0xDEAD5AFE) {
     char buf[200];
     snprintf(buf, sizeof(buf),
-             "PANIC at %us uptime | Heap: %u free, %u min | Stack HWM: %u words | PPS#%u | Loops: %u",
+             "PANIC at %" PRIu32 "s uptime | Heap: %" PRIu32 " free, %" PRIu32 " min | Stack HWM: %" PRIu32
+             " words | PPS#%" PRIu32 " | Loops: %" PRIu32,
              crash_ctx.uptime_sec, crash_ctx.heap_free, crash_ctx.heap_min,
              crash_ctx.main_stack_hwm, crash_ctx.pps_count, crash_ctx.loop_count);
     this->crash_report_ = buf;
@@ -157,6 +173,54 @@ void GPSPPSTime::loop() {
   }
   crash_ctx.loop_count++;
 #endif
+}
+
+/// PPS interrupt-latency diagnostic. The GPIO ISR stamps each edge with micros(); MCPWM
+/// latches the same edge in hardware to one 12.5 ns tick. Both counters are derived from
+/// the one 40 MHz crystal, so between two edges their spans agree to the tick unless the
+/// ISR ran late -- and the running sum of (ISR span - capture span) is therefore the ISR's
+/// latency relative to where the pairing started. The counters have unrelated zero points,
+/// so the absolute latency is not recoverable this way; its CHANGES are exact, which is
+/// what matters, because the discipline loop measures drift from the ISR stamp and any
+/// shift in latency lands 1:1 in clock_offset.
+///
+/// Diagnostic only: nothing reads it back. Pairing is strict -- exactly one new capture per
+/// accepted ISR edge -- because the capture sees every edge and the ISR's 900 ms guard does
+/// not, so a noise edge would otherwise pair an ISR stamp with the wrong capture.
+void GPSPPSTime::track_isr_latency_(uint32_t isr_us, bool clean) {
+  const uint32_t cap = this->pps_cap_prev_;
+  const uint32_t cap_count = this->pps_cap_count_;
+  if (!clean || cap_count == 0) {
+    this->lat_paired_ = false;
+    return;
+  }
+  if (this->lat_paired_ && cap_count == this->lat_prev_cap_count_ + 1) {
+    const int64_t isr_ticks =
+        static_cast<int64_t>(isr_us - this->lat_prev_isr_us_) * (PPS_CAPTURE_HZ / 1000000);
+    const int64_t cap_ticks = static_cast<uint32_t>(cap - this->lat_prev_cap_);  // wrap-safe < 53 s
+    const int64_t diff = isr_ticks - cap_ticks;
+    if (diff > LAT_PAIR_LIMIT_TICKS || diff < -LAT_PAIR_LIMIT_TICKS) {
+      // Spans disagree by more than any real latency: the two stamps are different edges.
+      ESP_LOGD(TAG, "ISR/capture spans disagree by %lld ticks; restarting latency pairing",
+               (long long) diff);
+      this->lat_level_ticks_ = 0;
+      this->lat_min_ticks_ = 0;
+    } else {
+      this->lat_level_ticks_ += diff;
+      if (this->lat_level_ticks_ < this->lat_min_ticks_)
+        this->lat_min_ticks_ = this->lat_level_ticks_;
+      this->lat_sum_ticks_ += this->lat_level_ticks_;
+      this->lat_n_++;
+    }
+  } else {
+    // (Re)start: this edge becomes the reference. Level and floor are both zero here.
+    this->lat_level_ticks_ = 0;
+    this->lat_min_ticks_ = 0;
+  }
+  this->lat_prev_isr_us_ = isr_us;
+  this->lat_prev_cap_ = cap;
+  this->lat_prev_cap_count_ = cap_count;
+  this->lat_paired_ = true;
 }
 
 void GPSPPSTime::set_pps_time_(time_t epoch, uint32_t pps_micros, int32_t compensation_us) {
@@ -250,6 +314,9 @@ void GPSPPSTime::apply_pps_correction_() {
 
   this->pps_count_++;
   this->last_pps_millis_ = millis();
+  // A pulse that follows an RMC with status V proves pulses continue without a reported fix.
+  if (this->pps_synced_ && this->rmc_status_.on_pps_while_void())
+    ESP_LOGW(TAG, "PPS keeps arriving while RMC reports status V (no fix); ESPHome 2026.12+ takes no NMEA time then");
 
   if (this->pps_count_ == 1) {
     // First accepted PPS after boot or re-sync: record timestamp and wait for
@@ -258,7 +325,7 @@ void GPSPPSTime::apply_pps_correction_() {
     this->prev_pps_micros_ = pps_micros;
     // Normalize the reconstructed edge time to [0, 1e6) purely for diagnostic logging.
     int32_t usec_estimate = static_cast<int32_t>(((system_us_at_pps_raw % 1000000) + 1000000) % 1000000);
-    ESP_LOGD(TAG, "First PPS accepted (usec=%d), waiting for second", usec_estimate);
+    ESP_LOGD(TAG, "First PPS accepted (usec=%" PRId32 "), waiting for second", usec_estimate);
     return;
   }
 
@@ -270,7 +337,7 @@ void GPSPPSTime::apply_pps_correction_() {
   // aligned with real GPS time even when loop() is slow.
   int extra_epochs = static_cast<int>((pps_interval_us + 500000u) / 1000000u) - 1;
   if (extra_epochs > 0) {
-    ESP_LOGW(TAG, "Missed %d PPS pulse(s) (interval: %u us), advancing epoch",
+    ESP_LOGW(TAG, "Missed %d PPS pulse(s) (interval: %" PRIu32 " us), advancing epoch",
              extra_epochs, pps_interval_us);
   }
 
@@ -281,10 +348,48 @@ void GPSPPSTime::apply_pps_correction_() {
     int32_t deviation = static_cast<int32_t>(pps_interval_us) - 1000000;
     if (deviation > 500 && deviation < 10000) {
       isr_latency_us = deviation;
-      ESP_LOGD(TAG, "PPS ISR latency detected: %d us", isr_latency_us);
+      ESP_LOGD(TAG, "PPS ISR latency detected: %" PRId32 " us", isr_latency_us);
     }
   }
   this->prev_pps_micros_ = pps_micros;
+
+  // Pulse-period sanity. The epoch advances exactly one second per accepted edge, so a
+  // pulse that is not a whole number of seconds long makes the served clock wrong at
+  // precisely the rate of its period error -- and NOTHING else here catches it. The
+  // missed-pulse detector rounds to the nearest second and so reads a 5 % error as a
+  // normal second; the NMEA cross-check compares the clock against the same module that
+  // produced the bad pulse, so it agrees; the epoch-diverged reset needs 2 s of drift.
+  //
+  // Measured 2026-09-23: a module coasting without lock emitted a ~1.054 s pulse. The
+  // server lost 5 % of real time, drifted 8 minutes out over three hours, and served it
+  // the whole way as stratum 1 with 92 us root dispersion. Refusing is the only correct
+  // answer: a client with no other source is better served by no reply than by a lie.
+  const int32_t period_residual_us =
+      static_cast<int32_t>(pps_interval_us) - (extra_epochs + 1) * 1000000;
+  const bool period_in_spec = extra_epochs >= 0 && period_residual_us <= PPS_PERIOD_TOLERANCE_US &&
+                              period_residual_us >= -PPS_PERIOD_TOLERANCE_US;
+  if (!period_in_spec) {
+    this->pps_period_good_streak_ = 0;
+    if (this->pps_period_bad_streak_ < PPS_PERIOD_BAD_STREAK)
+      this->pps_period_bad_streak_++;
+    if (this->pps_period_bad_streak_ >= PPS_PERIOD_BAD_STREAK && this->pps_period_healthy_) {
+      this->pps_period_healthy_ = false;
+      ESP_LOGE(TAG, "PPS period out of spec (%" PRIu32 " us, %+" PRId32 " us from a whole second): refusing to serve",
+               pps_interval_us, period_residual_us);
+    }
+  } else {
+    this->pps_period_bad_streak_ = 0;
+    if (this->pps_period_good_streak_ < PPS_PERIOD_GOOD_STREAK)
+      this->pps_period_good_streak_++;
+    if (this->pps_period_good_streak_ >= PPS_PERIOD_GOOD_STREAK && !this->pps_period_healthy_) {
+      this->pps_period_healthy_ = true;
+      ESP_LOGW(TAG, "PPS period back in spec (%" PRIu32 " us): serving again", pps_interval_us);
+    }
+  }
+
+  // Only a clean single-second interval can be paired edge-for-edge with the hardware
+  // capture; anything else restarts the pairing.
+  this->track_isr_latency_(pps_micros, period_in_spec && extra_epochs == 0);
 
   // PPS marks the start of the next second after the last GPS epoch.
   // extra_epochs compensates for any missed intermediate pulses.
@@ -475,49 +580,119 @@ void GPSPPSTime::apply_pps_correction_() {
            (long long) this->last_drift_us_);
 }
 
-void GPSPPSTime::on_update(TinyGPSPlus &tiny_gps) {
-  // Register TinyGPSCustom extractors on first call (needs TinyGPSPlus reference)
-  if (this->gp_gsv_sats_ == nullptr) {
-    this->gp_gsv_sats_ = new TinyGPSCustom(tiny_gps, "GPGSV", 3);
-    this->gl_gsv_sats_ = new TinyGPSCustom(tiny_gps, "GLGSV", 3);
-    this->ga_gsv_sats_ = new TinyGPSCustom(tiny_gps, "GAGSV", 3);
-    // Beidou answers to either talker ID depending on CFG-NMEA-BDSTALKERID; register both.
-    this->gb_gsv_sats_ = new TinyGPSCustom(tiny_gps, "GBGSV", 3);
-    this->bd_gsv_sats_ = new TinyGPSCustom(tiny_gps, "BDGSV", 3);
+void GPSPPSTime::on_nmea_tap_byte_(uint8_t byte) {
+  size_t len;
+  char *line = this->gsv_line_reader_.feed(byte, len);
+  if (line == nullptr)
+    return;
+  RmcStatus rmc_status;
+  if (parse_rmc_status(line, len, rmc_status)) {
+    this->handle_rmc_status_(rmc_status);
+    return;
+  }
+  GsvLine gsv;
+  if (parse_gsv_line(line, len, gsv)) {
+    this->handle_gsv_line_(gsv);
+  } else if (this->gsv_burst_open_ && millis() - this->gsv_last_ms_ > GSV_BURST_GAP_MS) {
+    // First other sentence after the burst gap: the burst is complete.
+    this->log_gsv_burst_();
+  }
+}
+
+void GPSPPSTime::handle_rmc_status_(RmcStatus status) {
+  if (this->rmc_status_.on_status(status) == RmcStatusTracker::EVENT_BACK_TO_ACTIVE)
+    ESP_LOGI(TAG, "RMC reports status A (fix) again");
+}
+
+void GPSPPSTime::log_gsv_burst_() {
+  this->gsv_burst_open_ = false;
+  ESP_LOGD(TAG, "GSV burst: GPS %u, GLONASS %u, Galileo %u, Beidou %u in view",
+           static_cast<unsigned>(this->last_gps_sat_count_), static_cast<unsigned>(this->last_glonass_sat_count_),
+           static_cast<unsigned>(this->last_galileo_sat_count_), static_cast<unsigned>(this->last_beidou_sat_count_));
+}
+
+void GPSPPSTime::handle_gsv_line_(const GsvLine &gsv) {
+  const uint32_t now = millis();
+  if (this->gsv_burst_.on_gsv(now)) {
+    if (this->gsv_burst_open_)
+      this->log_gsv_burst_();  // back-to-back bursts with no other sentence in between
+    this->gps_sv_counter_.begin_burst();
+    this->glonass_sv_counter_.begin_burst();
+    this->galileo_sv_counter_.begin_burst();
+    this->beidou_sv_counter_.begin_burst();
+  }
+  this->gsv_last_ms_ = now;
+  this->gsv_burst_open_ = true;
+
+  GsvTalkerCounter *counter;
+  switch (gsv.constellation) {
+    case GSV_CONSTELLATION_GLONASS:
+      counter = &this->glonass_sv_counter_;
+      break;
+    case GSV_CONSTELLATION_GALILEO:
+      counter = &this->galileo_sv_counter_;
+      break;
+    case GSV_CONSTELLATION_BEIDOU:
+      counter = &this->beidou_sv_counter_;
+      break;
+    case GSV_CONSTELLATION_GPS:
+    default:
+      counter = &this->gps_sv_counter_;
+      break;
+  }
+  counter->add_message(gsv.msg_num, gsv.sv_in_view, gsv.sv_id);
+  this->last_gps_sat_count_ = this->gps_sv_counter_.count();
+  this->last_glonass_sat_count_ = this->glonass_sv_counter_.count();
+  this->last_galileo_sat_count_ = this->galileo_sv_counter_.count();
+  this->last_beidou_sat_count_ = this->beidou_sv_counter_.count();
+}
+
+#ifdef GPS_PPS_TIME_GPS_DATA_API
+void GPSPPSTime::on_update(const gps::GPSData &data) {
+  if (data.is_updated(gps::GPS_FIELD_SATELLITES)) {
+    this->last_satellite_count_ = data.satellites;
   }
 
+  // Only RMC sets TIME and DATE together (GGA sets TIME alone), and the native parser sets
+  // neither from an RMC without status A: time is taken only while the receiver has a fix.
+  if (!data.is_updated(gps::GPS_FIELD_TIME) || !data.is_updated(gps::GPS_FIELD_DATE) || data.year < 2025) {
+    return;
+  }
+  this->handle_nmea_time_(NmeaTime{data.year, data.month, data.day, data.hour, data.minute, data.second});
+}
+#else
+void GPSPPSTime::on_update(TinyGPSPlus &tiny_gps) {
   if (tiny_gps.satellites.isValid()) {
     this->last_satellite_count_ = tiny_gps.satellites.value();
   }
-
-  // Update per-constellation satellite counts from GSV sentences
-  if (this->gp_gsv_sats_->isUpdated())
-    this->last_gps_sat_count_ = atoi(this->gp_gsv_sats_->value());
-  if (this->gl_gsv_sats_->isUpdated())
-    this->last_glonass_sat_count_ = atoi(this->gl_gsv_sats_->value());
-  if (this->ga_gsv_sats_->isUpdated())
-    this->last_galileo_sat_count_ = atoi(this->ga_gsv_sats_->value());
-  // Beidou: take whichever talker ID this receiver actually emits.
-  if (this->gb_gsv_sats_->isUpdated())
-    this->last_beidou_sat_count_ = atoi(this->gb_gsv_sats_->value());
-  else if (this->bd_gsv_sats_->isUpdated())
-    this->last_beidou_sat_count_ = atoi(this->bd_gsv_sats_->value());
 
   if (!tiny_gps.time.isValid() || !tiny_gps.date.isValid() ||
       !tiny_gps.time.isUpdated() || !tiny_gps.date.isUpdated() ||
       tiny_gps.date.year() < 2025) {
     return;
   }
+  // Reading the fields clears TinyGPS++'s isUpdated() flags, as before.
+  NmeaTime t{};
+  t.year = tiny_gps.date.year();
+  t.month = tiny_gps.date.month();
+  t.day = tiny_gps.date.day();
+  t.hour = tiny_gps.time.hour();
+  t.minute = tiny_gps.time.minute();
+  t.second = tiny_gps.time.second();
+  this->handle_nmea_time_(t);
+}
+#endif
 
+void GPSPPSTime::handle_nmea_time_(const NmeaTime &t) {
   ESPTime val{};
-  val.year = tiny_gps.date.year();
-  val.month = tiny_gps.date.month();
-  val.day_of_month = tiny_gps.date.day();
+  val.year = t.year;
+  val.month = t.month;
+  val.day_of_month = t.day;
   val.day_of_week = 1;
   val.day_of_year = 1;
-  val.hour = tiny_gps.time.hour();
-  val.minute = tiny_gps.time.minute();
-  val.second = tiny_gps.time.second();
+  val.hour = t.hour;
+  val.minute = t.minute;
+  val.second = t.second;
   val.recalc_timestamp_utc(false);
 
   this->gps_time_valid_ = true;
@@ -533,6 +708,7 @@ void GPSPPSTime::on_update(TinyGPSPlus &tiny_gps) {
                        now_tv.tv_usec / 1000;
     this->nmea_clock_delta_ms_ = static_cast<int32_t>(delta_ms);
     this->nmea_clock_delta_valid_ = true;
+    this->last_nmea_time_millis_ = millis();
     // A correct clock always puts this in [0, 1000): NMEA describes an edge that has
     // already passed and arrives before the next one. That bound is physical, not
     // calibrated -- do not retune it to an assumed parse delay. Measured here: ~73 ms,
@@ -624,6 +800,17 @@ void GPSPPSTime::update() {
   if (this->pps_interval_sensor_ != nullptr && this->pps_cap_interval_ != 0)
     this->pps_interval_sensor_->publish_state(this->pps_capture_ppb());
 
+  // Mean PPS interrupt latency over this update period, above the fastest edge seen since
+  // the pairing started. Averaging ~60 edges resolves well below the 1 us micros() step.
+  if (this->pps_isr_latency_sensor_ != nullptr && this->lat_n_ > 0) {
+    const double mean_ticks = static_cast<double>(this->lat_sum_ticks_) / this->lat_n_;
+    const double above_floor_us =
+        (mean_ticks - static_cast<double>(this->lat_min_ticks_)) / (PPS_CAPTURE_HZ / 1000000.0);
+    this->pps_isr_latency_sensor_->publish_state(static_cast<float>(above_floor_us));
+    this->lat_sum_ticks_ = 0;
+    this->lat_n_ = 0;
+  }
+
   // Publish crash report from previous boot (once, after HA connection is ready)
   if (this->crash_report_pending_ && this->crash_info_sensor_ != nullptr) {
     this->crash_info_sensor_->publish_state(this->crash_report_);
@@ -637,24 +824,29 @@ void GPSPPSTime::update() {
     this->satellites_sensor_->publish_state(total);
   }
 
-  if (this->gps_satellites_sensor_ != nullptr && this->gp_gsv_sats_ != nullptr && this->gp_gsv_sats_->isValid()) {
+  if (this->gps_satellites_sensor_ != nullptr && this->gps_sv_counter_.has_count()) {
     this->gps_satellites_sensor_->publish_state(this->last_gps_sat_count_);
   }
-  if (this->glonass_satellites_sensor_ != nullptr && this->gl_gsv_sats_ != nullptr && this->gl_gsv_sats_->isValid()) {
+  if (this->glonass_satellites_sensor_ != nullptr && this->glonass_sv_counter_.has_count()) {
     this->glonass_satellites_sensor_->publish_state(this->last_glonass_sat_count_);
   }
-  if (this->galileo_satellites_sensor_ != nullptr && this->ga_gsv_sats_ != nullptr && this->ga_gsv_sats_->isValid()) {
+  if (this->galileo_satellites_sensor_ != nullptr && this->galileo_sv_counter_.has_count()) {
     this->galileo_satellites_sensor_->publish_state(this->last_galileo_sat_count_);
   }
-  // Either Beidou talker ID counts as a valid source.
-  if (this->beidou_satellites_sensor_ != nullptr &&
-      ((this->gb_gsv_sats_ != nullptr && this->gb_gsv_sats_->isValid()) ||
-       (this->bd_gsv_sats_ != nullptr && this->bd_gsv_sats_->isValid()))) {
+  // Either Beidou talker ID feeds the same counter.
+  if (this->beidou_satellites_sensor_ != nullptr && this->beidou_sv_counter_.has_count()) {
     this->beidou_satellites_sensor_->publish_state(this->last_beidou_sat_count_);
   }
 
   if (this->nmea_clock_delta_sensor_ != nullptr && this->nmea_clock_delta_valid_) {
-    this->nmea_clock_delta_sensor_->publish_state(static_cast<float>(this->nmea_clock_delta_ms_));
+    // A frozen value would make a dead NMEA input look live: publish NAN once when it goes stale.
+    if (millis() - this->last_nmea_time_millis_ < NMEA_TIME_STALE_MS) {
+      this->nmea_clock_delta_sensor_->publish_state(static_cast<float>(this->nmea_clock_delta_ms_));
+      this->nmea_clock_delta_published_nan_ = false;
+    } else if (!this->nmea_clock_delta_published_nan_) {
+      this->nmea_clock_delta_sensor_->publish_state(NAN);
+      this->nmea_clock_delta_published_nan_ = true;
+    }
   }
 
   if (this->clock_offset_sensor_ != nullptr && this->pps_synced_) {
@@ -680,12 +872,15 @@ void GPSPPSTime::update() {
              time.year, time.month, time.day_of_month, time.hour, time.minute, time.second);
 
     if (this->gps_time_sensor_ != nullptr) {
-      char buf[20];
+      char buf[32];  // sized for any int field values, so -Wformat-truncation cannot fire
       snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
                time.year, time.month, time.day_of_month, time.hour, time.minute, time.second);
       this->gps_time_sensor_->publish_state(buf);
     }
   }
+  ESP_LOGD(TAG, "RMC status: last %c, A %" PRIu32 ", V %" PRIu32 " (%" PRIu32 " episodes) since boot",
+           this->rmc_status_.last_char(), this->rmc_status_.active_count(), this->rmc_status_.void_count(),
+           this->rmc_status_.void_episode_count());
 #ifdef USE_ESP_IDF
   UBaseType_t stack_hwm_words = uxTaskGetStackHighWaterMark(nullptr);
   ESP_LOGD(TAG, "Main stack HWM: %u words (%u bytes)",
@@ -696,6 +891,11 @@ void GPSPPSTime::update() {
 bool GPSPPSTime::is_synchronized() const {
   if (!this->pps_synced_)
     return false;
+  // A pulse that is not 1 Hz disciplines the clock to the wrong rate. Serving from it is
+  // worse than not serving: the error is invisible to clients, which see a healthy
+  // stratum-1 header. See the period check in apply_pps_correction_().
+  if (!this->pps_period_healthy_)
+    return false;
   return (millis() - this->last_pps_millis_) < PPS_TIMEOUT_MS;
 }
 
@@ -703,6 +903,8 @@ void GPSPPSTime::dump_config() {
   ESP_LOGCONFIG(TAG, "GPS PPS Time:");
   LOG_PIN("  PPS Pin: ", this->pps_pin_);
   ESP_LOGCONFIG(TAG, "  PPS Synced: %s", YESNO(this->pps_synced_));
+  ESP_LOGCONFIG(TAG, "  RMC status: last %c, A %" PRIu32 ", V %" PRIu32 " since boot", this->rmc_status_.last_char(),
+                this->rmc_status_.active_count(), this->rmc_status_.void_count());
 }
 
 }  // namespace gps_pps_time
